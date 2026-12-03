@@ -8,13 +8,17 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%232a2a2a'/%3E%3Cellipse cx='16' cy='16' rx='9' ry='7' fill='none' stroke='%23ffd23f' stroke-width='3'/%3E%3C/svg%3E">
 <!--
   Paddle's default payment link for the SANDBOX account (dev photo-api).
-  The Noemeo app opens a transaction's checkout URL, which is this page
-  plus ?_ptxn=txn_...; Paddle.js then opens Paddle's own checkout for
-  that transaction over the page. Card details are entered in Paddle's
+  The Noemeo app opens either a transaction's checkout URL, which is this
+  page plus ?_ptxn=txn_... (Paddle.js then opens Paddle's own checkout
+  for that transaction over the page), or the chooser: this page plus
+  ?options=txn_....pri_...,txn_....pri_... (photo-api's checkout start).
+  The chooser lists each option with the name and price Paddle's
+  PricePreview returns for its price ID, never text from the URL, and a
+  click opens that option's transaction. Card details are entered in Paddle's
   frame and never reach this page or Noemeo. This page stores nothing
   itself and has no backend. Credits are granted by photo-api's webhook,
   never by this page. noemeo-photo docs/accounts-and-billing-design.md,
-  flow B.
+  flow B; docs/operational-specs/2026-12-02-buy-pass-in-app.md, R2.
 -->
 <style>
   :root {
@@ -35,16 +39,27 @@
              font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; padding: 0.15rem 0.5rem;
              border-radius: 4px; margin-bottom: 1rem; }
   .help { font-size: 0.9rem; margin-top: 1.5rem; }
+  .options { list-style: none; padding: 0; margin: 1.25rem 0 0; }
+  .options li { margin: 0 0 0.75rem; }
+  .options button { width: 100%; text-align: left; font: inherit; color: var(--ink); background: #fff;
+                    border: 1px solid #767676; border-radius: 8px; padding: 0.85rem 1rem; cursor: pointer;
+                    display: flex; justify-content: space-between; gap: 1rem; }
+  .options button:hover { border-color: var(--ink); }
+  .options button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  .options button:disabled { cursor: default; opacity: 0.6; }
+  .options .name { font-weight: 600; }
+  .options .price { color: var(--ink-soft); white-space: nowrap; }
 </style>
 </head>
 <body>
 <main>
   <span class="sandbox">Sandbox: no real payments</span>
   <div role="status" aria-live="polite">
-    <h1 id="title">Opening checkout…</h1>
-    <p id="detail">Paddle, our payment provider and merchant of record, takes the payment and emails your receipt. Check that it's the pass you chose in the Noemeo app.</p>
+    <h1 id="title" tabindex="-1">Opening checkout…</h1>
+    <p id="detail">Paddle, our payment provider and merchant of record, takes the payment and emails your receipt.</p>
   </div>
-  <noscript><p>Checkout needs JavaScript. Turn it on for this page, then choose Buy pass in the Noemeo app again.</p></noscript>
+  <ul class="options" id="options" hidden></ul>
+  <noscript><p>Checkout needs JavaScript. Turn it on for this page, then choose Add credits in the Noemeo app again.</p></noscript>
   <p class="help">Trouble paying? Write to <a href="mailto:ilya@noemeo.com">ilya@noemeo.com</a>. <a href="/">About Noemeo</a></p>
 </main>
 <script src="https://cdn.paddle.com/paddle/v2/paddle.js"></script>
@@ -53,6 +68,12 @@
   const CLIENT_TOKEN = "test_7be3e1058436159e5eb6594e00b";
   // If Paddle hasn't shown the checkout by then, say so instead of waiting forever.
   const LOAD_TIMEOUT_MS = 20000;
+  // If Paddle hasn't priced the options by then, list them without prices.
+  const PREVIEW_TIMEOUT_MS = 8000;
+  // photo-api sends one option per pass on sale; more is not a link it made.
+  const MAX_OPTIONS = 4;
+  const TRANSACTION_ID = /^txn_[a-z0-9]{26}$/;
+  const PRICE_ID = /^pri_[a-z0-9]{26}$/;
 
   const title = document.getElementById("title");
   const detail = document.getElementById("detail");
@@ -61,54 +82,163 @@
   let loaded = false;
   let failed = false;
   let timedOut = false;  // only a timeout's "invalid" may be undone; a real error stays
+  let chooser = false;   // the options are listed: a failed or closed checkout offers them again
+  let attempt = 0;       // each opened checkout's own load timer; older ones are ignored
+  function setOptionsEnabled(enabled) {
+    for (const button of document.querySelectorAll("#options button")) button.disabled = !enabled;
+  }
   function invalid() {
     failed = true;
+    if (chooser) {
+      show("That option couldn't open",
+        "It may have expired or already been paid. Choose an option again, or choose Add credits in the Noemeo app to start again.");
+      setOptionsEnabled(true);
+      return;
+    }
     show("This checkout link isn't valid",
-      "It may have expired or already been paid. Choose Buy pass in the Noemeo app to start again.");
+      "It may have expired or already been paid. Choose Add credits in the Noemeo app to start again.");
   }
   function opened() {
     // Any sign of a working checkout; undo a timeout that fired on a slow load.
     loaded = true;
     if (failed && timedOut && !paid) {
       failed = false;
+      if (chooser) setOptionsEnabled(false);
       show("Checkout is open", "Paddle, our payment provider and merchant of record, takes the payment and emails your receipt.");
     }
   }
 
-  if (!new URLSearchParams(location.search).has("_ptxn")) {
-    show("Buy a pass from the Noemeo app",
-      "Open Noemeo's account panel and choose a pass; checkout opens in your browser.");
+  // The chooser's options: each "txn_….pri_…" pair with both IDs shaped
+  // like Paddle's; anything else in the URL is ignored, never shown.
+  function chooserOptions(params) {
+    const raw = params.get("options");
+    if (!raw) return [];
+    const options = [];
+    for (const pair of raw.split(",")) {
+      const [transactionId, priceId, extra] = pair.split(".");
+      if (extra === undefined && TRANSACTION_ID.test(transactionId || "") && PRICE_ID.test(priceId || "")) {
+        options.push({ transactionId, priceId });
+      }
+    }
+    return options.length <= MAX_OPTIONS ? options : [];
+  }
+
+  function eventCallback(event) {
+    switch (event.name) {
+      case "checkout.completed":
+        paid = true;
+        document.getElementById("options").hidden = true;
+        show("Payment received",
+          "Return to Noemeo. Your credits will appear shortly; the app updates by itself.");
+        break;
+      case "checkout.error":
+        if (!loaded) invalid();
+        break;
+      case "checkout.closed":
+        // Also fires after a declined or still-processing payment, so
+        // don't claim nothing was charged.
+        if (paid) break;
+        if (chooser) {
+          if (!failed) show("Checkout closed",
+            "If you were charged, your credits will still appear in the app. Otherwise, choose an option to try again.");
+          setOptionsEnabled(true);
+        } else if (!failed) {
+          show("Checkout closed",
+            "If you were charged, your credits will still appear in the app. To add credits, choose Add credits in Noemeo again.");
+        }
+        break;
+      default:
+        // checkout.loaded and every later step prove the checkout opened.
+        if (String(event.name).startsWith("checkout.")) opened();
+    }
+  }
+
+  function waitForCheckout() {
+    const mine = ++attempt;
+    setTimeout(() => {
+      if (mine === attempt && !loaded && !paid && !failed) { timedOut = true; invalid(); }
+    }, LOAD_TIMEOUT_MS);
+  }
+
+  // Each option's button, labelled from Paddle's preview when it came
+  // back; otherwise "Option N", with the price left to the checkout.
+  function listOptions(options, previewed) {
+    const list = document.getElementById("options");
+    list.replaceChildren();
+    options.forEach((option, index) => {
+      const item = document.createElement("li");
+      const button = document.createElement("button");
+      button.type = "button";
+      const name = document.createElement("span");
+      name.className = "name";
+      const price = document.createElement("span");
+      price.className = "price";
+      const line = previewed && previewed.get(option.priceId);
+      name.textContent = (line && line.name) || `Option ${index + 1}`;
+      price.textContent = (line && line.price) || "price shown at checkout";
+      button.append(name, price);
+      button.addEventListener("click", () => {
+        setOptionsEnabled(false);
+        loaded = false; failed = false; timedOut = false;
+        show("Opening checkout…",
+          "Paddle, our payment provider and merchant of record, takes the payment and emails your receipt.");
+        title.focus();  // the clicked button is disabled; keep keyboard focus on the page's status
+        Paddle.Checkout.open({ transactionId: option.transactionId });
+        waitForCheckout();
+      });
+      item.append(button);
+      list.append(item);
+    });
+    list.hidden = false;
+    chooser = true;
+    detail.textContent = "Paddle, our payment provider and merchant of record, takes the payment and emails your receipt.";
+  }
+
+  // {price ID: {name, price}} from Paddle's preview: the price's name as
+  // the catalogue holds it, and its total for the visitor's location
+  // (currency and tax as Paddle gives them).
+  function previewPrices(options) {
+    const preview = Paddle.PricePreview({
+      items: options.map((option) => ({ priceId: option.priceId, quantity: 1 })),
+    }).then((result) => {
+      const lines = new Map();
+      for (const line of result.data.details.lineItems) {
+        const name = line.price && typeof line.price.name === "string" ? line.price.name.trim() : "";
+        const total = line.formattedTotals && line.formattedTotals.total;
+        if (line.price && line.price.id) {
+          lines.set(line.price.id, { name, price: typeof total === "string" ? total : "" });
+        }
+      }
+      return lines;
+    });
+    const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), PREVIEW_TIMEOUT_MS));
+    return Promise.race([preview, timeout]);
+  }
+
+  const params = new URLSearchParams(location.search);
+  const options = params.has("_ptxn") ? [] : chooserOptions(params);
+  if (!params.has("_ptxn") && options.length === 0) {
+    if (params.has("options")) {
+      invalid();
+    } else {
+      show("Add credits from the Noemeo app",
+        "Choose Add credits in Noemeo; checkout opens in your browser.");
+    }
   } else if (typeof Paddle === "undefined") {
     show("Checkout couldn't load",
-      "Check your connection or content blocker, then choose Buy pass in the Noemeo app again.");
+      "Check your connection or content blocker, then choose Add credits in the Noemeo app again.");
   } else {
     Paddle.Environment.set("sandbox");
-    Paddle.Initialize({
-      token: CLIENT_TOKEN,
-      // With _ptxn in the URL, Paddle.js opens that transaction's checkout.
-      eventCallback(event) {
-        switch (event.name) {
-          case "checkout.completed":
-            paid = true;
-            show("Payment received",
-              "Return to Noemeo. Your credits will appear shortly; the app updates by itself.");
-            break;
-          case "checkout.error":
-            if (!loaded) invalid();
-            break;
-          case "checkout.closed":
-            // Also fires after a declined or still-processing payment, so
-            // don't claim nothing was charged.
-            if (!paid && !failed) show("Checkout closed",
-              "If you were charged, your credits will still appear in the app. To buy, choose Buy pass in Noemeo again.");
-            break;
-          default:
-            // checkout.loaded and every later step prove the checkout opened.
-            if (String(event.name).startsWith("checkout.")) opened();
-        }
-      },
-    });
-    setTimeout(() => { if (!loaded && !paid && !failed) { timedOut = true; invalid(); } }, LOAD_TIMEOUT_MS);
+    // With _ptxn in the URL, Paddle.js opens that transaction's checkout.
+    Paddle.Initialize({ token: CLIENT_TOKEN, eventCallback });
+    if (options.length === 0) {
+      waitForCheckout();
+    } else {
+      show("Choose your credits", "Loading prices…");
+      previewPrices(options)
+        .then((previewed) => listOptions(options, previewed))
+        .catch(() => listOptions(options, null));
+    }
   }
 </script>
 </body>
