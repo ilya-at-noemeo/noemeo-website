@@ -1,0 +1,34 @@
+# Copy to .github/workflows/pr-review.yml in each repo you want reviewed.
+# Needs the repo (or account) secret CLAUDE_CODE_OAUTH_TOKEN.
+name: PR review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "PR number to review"
+        required: true
+      full:
+        description: "Review the whole PR again, not just new commits"
+        type: boolean
+        default: false
+
+concurrency:
+  group: pr-review-${{ github.event.pull_request.number || github.event.inputs.pr }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+# Pinned to a release tag: this workflow receives your Claude token, so it
+# should only run harness code you have released. Bump the tag to upgrade.
+jobs:
+  review:
+    uses: ilya-at-noemeo/pr-reviewer/.github/workflows/review.yml@v0.1.0
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      # Read access to the private pr-reviewer repo (fine-grained token, Contents: read).
+      PR_REVIEWER_TOKEN: ${{ secrets.PR_REVIEWER_TOKEN }}
